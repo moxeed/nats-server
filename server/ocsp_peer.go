@@ -1,4 +1,4 @@
-// Copyright 2023 The NATS Authors
+// Copyright 2023-2025 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -306,13 +306,13 @@ func (s *Server) certOCSPGood(link *certidp.ChainLink, opts *certidp.OCSPPeerCon
 	// Check our cache before calling out to the CA OCSP responder
 	s.Debugf(certidp.DbgCheckingCacheForCert, subj, fingerprint)
 	if rawResp = rc.Get(fingerprint, sLogs); len(rawResp) > 0 {
-		// Signature validation of CA's OCSP response occurs in ParseResponse
-		ocspr, err = ocsp.ParseResponse(rawResp, link.Issuer)
+		// Signature and serial number validation of CA's OCSP response occurs in ParseResponseForCert
+		ocspr, err = ocsp.ParseResponseForCert(rawResp, link.Leaf, link.Issuer)
 		if err == nil && ocspr != nil {
 			// Check if OCSP Response delegation present and if so is valid
 			if !certidp.ValidDelegationCheck(link.Issuer, ocspr) {
 				// Invalid delegation was already in cache, purge it and don't use it
-				s.Debugf(certidp.MsgCachedOCSPResponseInvalid, subj)
+				s.Debugf(certidp.MsgCachedOCSPResponseInvalid, subj, fingerprint)
 				rc.Delete(fingerprint, true, sLogs)
 				goto AFTERCACHE
 			}
@@ -356,8 +356,8 @@ AFTERCACHE:
 			}
 			return certidp.MsgFailedOCSPResponseFetch, false
 		}
-		// Signature validation of CA's OCSP response occurs in ParseResponse
-		ocspr, err = ocsp.ParseResponse(rawResp, link.Issuer)
+		// Signature and serial number validation of CA's OCSP response occurs in ParseResponseForCert
+		ocspr, err = ocsp.ParseResponseForCert(rawResp, link.Leaf, link.Issuer)
 		if err == nil && ocspr != nil {
 			// Check if OCSP Response delegation present and if so is valid
 			if !certidp.ValidDelegationCheck(link.Issuer, ocspr) {

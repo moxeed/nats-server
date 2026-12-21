@@ -1,4 +1,4 @@
-// Copyright 2024 The NATS Authors
+// Copyright 2024-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -12,7 +12,6 @@
 // limitations under the License.
 
 //go:build !skip_js_tests
-// +build !skip_js_tests
 
 package server
 
@@ -21,43 +20,39 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/klauspost/compress/s2"
-
 	"github.com/nats-io/nats.go"
 )
 
-func metadataAllSet(featureLevel string) map[string]string {
+func TestGetAndSupportsRequiredApiLevel(t *testing.T) {
+	require_Equal(t, getRequiredApiLevel(nil), _EMPTY_)
+	require_Equal(t, getRequiredApiLevel(map[string]string{}), _EMPTY_)
+	require_Equal(t, getRequiredApiLevel(map[string]string{JSRequiredLevelMetadataKey: "1"}), "1")
+	require_Equal(t, getRequiredApiLevel(map[string]string{JSRequiredLevelMetadataKey: "text"}), "text")
+
+	require_True(t, supportsRequiredApiLevel(nil))
+	require_True(t, supportsRequiredApiLevel(map[string]string{}))
+	require_True(t, supportsRequiredApiLevel(map[string]string{JSRequiredLevelMetadataKey: "1"}))
+	require_True(t, supportsRequiredApiLevel(map[string]string{JSRequiredLevelMetadataKey: strconv.Itoa(JSApiLevel)}))
+	require_False(t, supportsRequiredApiLevel(map[string]string{JSRequiredLevelMetadataKey: "text"}))
+}
+
+func metadataAtLevel(featureLevel string) map[string]string {
 	return map[string]string{
-		JSCreatedVersionMetadataKey: VERSION,
-		JSCreatedLevelMetadataKey:   strconv.Itoa(JSApiLevel),
-		JSRequiredLevelMetadataKey:  featureLevel,
+		JSRequiredLevelMetadataKey: featureLevel,
 	}
 }
 
 func metadataPrevious() map[string]string {
 	return map[string]string{
-		JSCreatedVersionMetadataKey: "previous-version",
-		JSCreatedLevelMetadataKey:   "previous-level",
-		JSRequiredLevelMetadataKey:  "previous-level",
-	}
-}
-
-func metadataUpdatedPrevious(featureLevel string) map[string]string {
-	return map[string]string{
-		JSCreatedVersionMetadataKey: "previous-version",
-		JSCreatedLevelMetadataKey:   "previous-level",
-		JSRequiredLevelMetadataKey:  featureLevel,
-	}
-}
-
-func metadataOnlyRequired() map[string]string {
-	return map[string]string{
-		JSRequiredLevelMetadataKey: "0",
+		JSRequiredLevelMetadataKey: "previous-level",
 	}
 }
 
@@ -65,45 +60,68 @@ func TestJetStreamSetStaticStreamMetadata(t *testing.T) {
 	for _, test := range []struct {
 		desc             string
 		cfg              *StreamConfig
-		prev             *StreamConfig
 		expectedMetadata map[string]string
 	}{
 		{
-			desc:             "create",
+			desc:             "empty",
 			cfg:              &StreamConfig{},
-			prev:             nil,
-			expectedMetadata: metadataAllSet("0"),
+			expectedMetadata: metadataAtLevel("0"),
 		},
 		{
-			desc:             "create/overwrite-user-provided",
+			desc:             "overwrite-user-provided",
 			cfg:              &StreamConfig{Metadata: metadataPrevious()},
-			prev:             nil,
-			expectedMetadata: metadataAllSet("0"),
+			expectedMetadata: metadataAtLevel("0"),
 		},
 		{
-			desc:             "update",
-			cfg:              &StreamConfig{},
-			prev:             &StreamConfig{Metadata: metadataPrevious()},
-			expectedMetadata: metadataUpdatedPrevious("0"),
-		},
-		{
-			desc:             "update/empty-prev-metadata",
-			cfg:              &StreamConfig{},
-			prev:             &StreamConfig{},
-			expectedMetadata: metadataOnlyRequired(),
-		},
-		{
-			desc:             "update/empty-prev-metadata/delete-user-provided",
+			desc:             "empty-prev-metadata/delete-user-provided",
 			cfg:              &StreamConfig{Metadata: metadataPrevious()},
-			prev:             &StreamConfig{},
-			expectedMetadata: metadataOnlyRequired(),
+			expectedMetadata: metadataAtLevel("0"),
+		},
+		{
+			desc:             "AllowMsgTTL",
+			cfg:              &StreamConfig{AllowMsgTTL: true},
+			expectedMetadata: metadataAtLevel("1"),
+		},
+		{
+			desc:             "SubjectDeleteMarkerTTL",
+			cfg:              &StreamConfig{SubjectDeleteMarkerTTL: time.Second},
+			expectedMetadata: metadataAtLevel("1"),
+		},
+		{
+			desc:             "AllowMsgCounter",
+			cfg:              &StreamConfig{AllowMsgCounter: true},
+			expectedMetadata: metadataAtLevel("2"),
+		},
+		{
+			desc:             "AllowAtomicPublish",
+			cfg:              &StreamConfig{AllowAtomicPublish: true},
+			expectedMetadata: metadataAtLevel("2"),
+		},
+		{
+			desc:             "AllowMsgSchedules",
+			cfg:              &StreamConfig{AllowMsgSchedules: true},
+			expectedMetadata: metadataAtLevel("2"),
+		},
+		{
+			desc:             "AsyncPersistMode",
+			cfg:              &StreamConfig{PersistMode: AsyncPersistMode},
+			expectedMetadata: metadataAtLevel("2"),
+		},
+		{
+			desc:             "AllowBatchPublish",
+			cfg:              &StreamConfig{AllowBatchPublish: true},
+			expectedMetadata: metadataAtLevel("4"),
 		},
 	} {
 		t.Run(test.desc, func(t *testing.T) {
-			setStaticStreamMetadata(test.cfg, test.prev)
-			require_Equal(t, test.cfg.Metadata[JSCreatedVersionMetadataKey], test.expectedMetadata[JSCreatedVersionMetadataKey])
-			require_Equal(t, test.cfg.Metadata[JSCreatedLevelMetadataKey], test.expectedMetadata[JSCreatedLevelMetadataKey])
-			require_Equal(t, test.cfg.Metadata[JSRequiredLevelMetadataKey], test.expectedMetadata[JSRequiredLevelMetadataKey])
+			setStaticStreamMetadata(test.cfg)
+			level := test.cfg.Metadata[JSRequiredLevelMetadataKey]
+			require_Equal(t, level, test.expectedMetadata[JSRequiredLevelMetadataKey])
+
+			// Ensure we up the server API level if we introduced a feature that requires it.
+			l, err := strconv.Atoi(level)
+			require_NoError(t, err)
+			require_True(t, l <= JSApiLevel)
 		})
 	}
 }
@@ -117,25 +135,90 @@ func TestJetStreamSetStaticStreamMetadataRemoveDynamicFields(t *testing.T) {
 	}
 
 	cfg := StreamConfig{Metadata: dynamicMetadata()}
-	setStaticStreamMetadata(&cfg, nil)
-	require_True(t, reflect.DeepEqual(cfg.Metadata, metadataAllSet("0")))
-
-	cfg = StreamConfig{Metadata: dynamicMetadata()}
-	prevCfg := StreamConfig{Metadata: metadataAllSet("0")}
-	setStaticStreamMetadata(&cfg, &prevCfg)
-	require_True(t, reflect.DeepEqual(cfg.Metadata, metadataAllSet("0")))
+	setStaticStreamMetadata(&cfg)
+	require_True(t, reflect.DeepEqual(cfg.Metadata, metadataAtLevel("0")))
 }
 
 func TestJetStreamSetDynamicStreamMetadata(t *testing.T) {
-	cfg := StreamConfig{Metadata: metadataAllSet("0")}
+	cfg := StreamConfig{Metadata: metadataAtLevel("0")}
 	newCfg := setDynamicStreamMetadata(&cfg)
 
 	// Only new metadata must contain dynamic fields.
-	metadata := metadataAllSet("0")
+	metadata := metadataAtLevel("0")
 	require_True(t, reflect.DeepEqual(cfg.Metadata, metadata))
 	metadata[JSServerVersionMetadataKey] = VERSION
 	metadata[JSServerLevelMetadataKey] = strconv.Itoa(JSApiLevel)
 	require_True(t, reflect.DeepEqual(newCfg.Metadata, metadata))
+}
+
+func TestJetStreamCopyStreamMetadata(t *testing.T) {
+	for _, test := range []struct {
+		desc string
+		cfg  *StreamConfig
+		prev *StreamConfig
+	}{
+		{
+			desc: "no-previous-ignore",
+			cfg:  &StreamConfig{Metadata: metadataAtLevel("-1")},
+			prev: nil,
+		},
+		{
+			desc: "nil-previous-metadata-ignore",
+			cfg:  &StreamConfig{Metadata: metadataAtLevel("-1")},
+			prev: &StreamConfig{Metadata: nil},
+		},
+		{
+			desc: "nil-current-metadata-ignore",
+			cfg:  &StreamConfig{Metadata: nil},
+			prev: &StreamConfig{Metadata: metadataPrevious()},
+		},
+		{
+			desc: "copy-previous",
+			cfg:  &StreamConfig{Metadata: metadataAtLevel("-1")},
+			prev: &StreamConfig{Metadata: metadataPrevious()},
+		},
+		{
+			desc: "delete-missing-fields",
+			cfg:  &StreamConfig{Metadata: metadataAtLevel("-1")},
+			prev: &StreamConfig{Metadata: make(map[string]string)},
+		},
+	} {
+		t.Run(test.desc, func(t *testing.T) {
+			copyStreamMetadata(test.cfg, test.prev)
+
+			var expectedMetadata map[string]string
+			if test.prev != nil {
+				expectedMetadata = test.prev.Metadata
+			}
+
+			value, ok := expectedMetadata[JSRequiredLevelMetadataKey]
+			if ok {
+				require_Equal(t, test.cfg.Metadata[JSRequiredLevelMetadataKey], value)
+			} else {
+				// Key shouldn't exist.
+				_, ok = test.cfg.Metadata[JSRequiredLevelMetadataKey]
+				require_False(t, ok)
+			}
+		})
+	}
+}
+
+func TestJetStreamCopyStreamMetadataRemoveDynamicFields(t *testing.T) {
+	dynamicMetadata := func() map[string]string {
+		return map[string]string{
+			JSServerVersionMetadataKey: "dynamic-version",
+			JSServerLevelMetadataKey:   "dynamic-version",
+		}
+	}
+
+	cfg := StreamConfig{Metadata: dynamicMetadata()}
+	copyStreamMetadata(&cfg, nil)
+	require_Equal(t, len(cfg.Metadata), 0)
+
+	cfg = StreamConfig{Metadata: dynamicMetadata()}
+	prevCfg := StreamConfig{Metadata: metadataAtLevel("0")}
+	copyStreamMetadata(&cfg, &prevCfg)
+	require_True(t, reflect.DeepEqual(cfg.Metadata, metadataAtLevel("0")))
 }
 
 func TestJetStreamSetStaticConsumerMetadata(t *testing.T) {
@@ -144,69 +227,48 @@ func TestJetStreamSetStaticConsumerMetadata(t *testing.T) {
 	for _, test := range []struct {
 		desc             string
 		cfg              *ConsumerConfig
-		prev             *ConsumerConfig
 		expectedMetadata map[string]string
 	}{
 		{
-			desc:             "create",
+			desc:             "empty",
 			cfg:              &ConsumerConfig{},
-			prev:             nil,
-			expectedMetadata: metadataAllSet("0"),
+			expectedMetadata: metadataAtLevel("0"),
 		},
 		{
-			desc:             "create/PauseUntil/zero",
-			cfg:              &ConsumerConfig{PauseUntil: &pauseUntilZero},
-			prev:             nil,
-			expectedMetadata: metadataAllSet("0"),
-		},
-		{
-			desc:             "create/PauseUntil",
-			cfg:              &ConsumerConfig{PauseUntil: &pauseUntil},
-			prev:             nil,
-			expectedMetadata: metadataAllSet("1"),
-		},
-		{
-			desc:             "create/overwrite-user-provided",
+			desc:             "overwrite-user-provided",
 			cfg:              &ConsumerConfig{Metadata: metadataPrevious()},
-			prev:             nil,
-			expectedMetadata: metadataAllSet("0"),
+			expectedMetadata: metadataAtLevel("0"),
 		},
 		{
-			desc:             "update",
-			cfg:              &ConsumerConfig{},
-			prev:             &ConsumerConfig{Metadata: metadataPrevious()},
-			expectedMetadata: metadataUpdatedPrevious("0"),
-		},
-		{
-			desc:             "create/PauseUntil/zero",
+			desc:             "PauseUntil/zero",
 			cfg:              &ConsumerConfig{PauseUntil: &pauseUntilZero},
-			prev:             &ConsumerConfig{Metadata: metadataPrevious()},
-			expectedMetadata: metadataUpdatedPrevious("0"),
+			expectedMetadata: metadataAtLevel("0"),
 		},
 		{
-			desc:             "update/PauseUntil",
+			desc:             "PauseUntil",
 			cfg:              &ConsumerConfig{PauseUntil: &pauseUntil},
-			prev:             &ConsumerConfig{Metadata: metadataPrevious()},
-			expectedMetadata: metadataUpdatedPrevious("1"),
+			expectedMetadata: metadataAtLevel("1"),
 		},
 		{
-			desc:             "update/empty-prev-metadata",
-			cfg:              &ConsumerConfig{},
-			prev:             &ConsumerConfig{},
-			expectedMetadata: metadataOnlyRequired(),
+			desc:             "Pinned",
+			cfg:              &ConsumerConfig{PriorityPolicy: PriorityPinnedClient, PriorityGroups: []string{"a"}},
+			expectedMetadata: metadataAtLevel("1"),
 		},
 		{
-			desc:             "update/empty-prev-metadata/delete-user-provided",
-			cfg:              &ConsumerConfig{Metadata: metadataPrevious()},
-			prev:             &ConsumerConfig{},
-			expectedMetadata: metadataOnlyRequired(),
+			desc:             "AckFlowControl",
+			cfg:              &ConsumerConfig{AckPolicy: AckFlowControl},
+			expectedMetadata: metadataAtLevel("4"),
 		},
 	} {
 		t.Run(test.desc, func(t *testing.T) {
-			setStaticConsumerMetadata(test.cfg, test.prev)
-			require_Equal(t, test.cfg.Metadata[JSCreatedVersionMetadataKey], test.expectedMetadata[JSCreatedVersionMetadataKey])
-			require_Equal(t, test.cfg.Metadata[JSCreatedLevelMetadataKey], test.expectedMetadata[JSCreatedLevelMetadataKey])
-			require_Equal(t, test.cfg.Metadata[JSRequiredLevelMetadataKey], test.expectedMetadata[JSRequiredLevelMetadataKey])
+			setStaticConsumerMetadata(test.cfg)
+			level := test.cfg.Metadata[JSRequiredLevelMetadataKey]
+			require_Equal(t, level, test.expectedMetadata[JSRequiredLevelMetadataKey])
+
+			// Ensure we up the server API level if we introduced a feature that requires it.
+			l, err := strconv.Atoi(level)
+			require_NoError(t, err)
+			require_True(t, l <= JSApiLevel)
 		})
 	}
 }
@@ -220,21 +282,16 @@ func TestJetStreamSetStaticConsumerMetadataRemoveDynamicFields(t *testing.T) {
 	}
 
 	cfg := ConsumerConfig{Metadata: dynamicMetadata()}
-	setStaticConsumerMetadata(&cfg, nil)
-	require_True(t, reflect.DeepEqual(cfg.Metadata, metadataAllSet("0")))
-
-	cfg = ConsumerConfig{Metadata: dynamicMetadata()}
-	prevCfg := ConsumerConfig{Metadata: metadataAllSet("0")}
-	setStaticConsumerMetadata(&cfg, &prevCfg)
-	require_True(t, reflect.DeepEqual(cfg.Metadata, metadataAllSet("0")))
+	setStaticConsumerMetadata(&cfg)
+	require_True(t, reflect.DeepEqual(cfg.Metadata, metadataAtLevel("0")))
 }
 
 func TestJetStreamSetDynamicConsumerMetadata(t *testing.T) {
-	cfg := ConsumerConfig{Metadata: metadataAllSet("0")}
+	cfg := ConsumerConfig{Metadata: metadataAtLevel("0")}
 	newCfg := setDynamicConsumerMetadata(&cfg)
 
 	// Only new metadata must contain dynamic fields.
-	metadata := metadataAllSet("0")
+	metadata := metadataAtLevel("0")
 	require_True(t, reflect.DeepEqual(cfg.Metadata, metadata))
 	metadata[JSServerVersionMetadataKey] = VERSION
 	metadata[JSServerLevelMetadataKey] = strconv.Itoa(JSApiLevel)
@@ -242,14 +299,14 @@ func TestJetStreamSetDynamicConsumerMetadata(t *testing.T) {
 }
 
 func TestJetStreamSetDynamicConsumerInfoMetadata(t *testing.T) {
-	ci := ConsumerInfo{Config: &ConsumerConfig{Metadata: metadataAllSet("0")}}
+	ci := ConsumerInfo{Config: &ConsumerConfig{Metadata: metadataAtLevel("0")}}
 	newCi := setDynamicConsumerInfoMetadata(&ci)
 
 	// Configs should not equal, as that would mean we've overwritten the original ConsumerInfo.
 	require_False(t, reflect.DeepEqual(ci, newCi))
 
 	// Only new metadata must contain dynamic fields.
-	metadata := metadataAllSet("0")
+	metadata := metadataAtLevel("0")
 	require_True(t, reflect.DeepEqual(ci.Config.Metadata, metadata))
 	metadata[JSServerVersionMetadataKey] = VERSION
 	metadata[JSServerLevelMetadataKey] = strconv.Itoa(JSApiLevel)
@@ -264,12 +321,12 @@ func TestJetStreamCopyConsumerMetadata(t *testing.T) {
 	}{
 		{
 			desc: "no-previous-ignore",
-			cfg:  &ConsumerConfig{Metadata: metadataAllSet("-1")},
+			cfg:  &ConsumerConfig{Metadata: metadataAtLevel("-1")},
 			prev: nil,
 		},
 		{
 			desc: "nil-previous-metadata-ignore",
-			cfg:  &ConsumerConfig{Metadata: metadataAllSet("-1")},
+			cfg:  &ConsumerConfig{Metadata: metadataAtLevel("-1")},
 			prev: &ConsumerConfig{Metadata: nil},
 		},
 		{
@@ -279,12 +336,12 @@ func TestJetStreamCopyConsumerMetadata(t *testing.T) {
 		},
 		{
 			desc: "copy-previous",
-			cfg:  &ConsumerConfig{Metadata: metadataAllSet("-1")},
+			cfg:  &ConsumerConfig{Metadata: metadataAtLevel("-1")},
 			prev: &ConsumerConfig{Metadata: metadataPrevious()},
 		},
 		{
 			desc: "delete-missing-fields",
-			cfg:  &ConsumerConfig{Metadata: metadataAllSet("-1")},
+			cfg:  &ConsumerConfig{Metadata: metadataAtLevel("-1")},
 			prev: &ConsumerConfig{Metadata: make(map[string]string)},
 		},
 	} {
@@ -296,25 +353,7 @@ func TestJetStreamCopyConsumerMetadata(t *testing.T) {
 				expectedMetadata = test.prev.Metadata
 			}
 
-			value, ok := expectedMetadata[JSCreatedVersionMetadataKey]
-			if ok {
-				require_Equal(t, test.cfg.Metadata[JSCreatedVersionMetadataKey], value)
-			} else {
-				// Key shouldn't exist.
-				_, ok = test.cfg.Metadata[JSCreatedVersionMetadataKey]
-				require_False(t, ok)
-			}
-
-			value, ok = expectedMetadata[JSCreatedLevelMetadataKey]
-			if ok {
-				require_Equal(t, test.cfg.Metadata[JSCreatedLevelMetadataKey], value)
-			} else {
-				// Key shouldn't exist.
-				_, ok = test.cfg.Metadata[JSCreatedLevelMetadataKey]
-				require_False(t, ok)
-			}
-
-			value, ok = expectedMetadata[JSRequiredLevelMetadataKey]
+			value, ok := expectedMetadata[JSRequiredLevelMetadataKey]
 			if ok {
 				require_Equal(t, test.cfg.Metadata[JSRequiredLevelMetadataKey], value)
 			} else {
@@ -339,9 +378,9 @@ func TestJetStreamCopyConsumerMetadataRemoveDynamicFields(t *testing.T) {
 	require_Equal(t, len(cfg.Metadata), 0)
 
 	cfg = ConsumerConfig{Metadata: dynamicMetadata()}
-	prevCfg := ConsumerConfig{Metadata: metadataAllSet("0")}
+	prevCfg := ConsumerConfig{Metadata: metadataAtLevel("0")}
 	copyConsumerMetadata(&cfg, &prevCfg)
-	require_True(t, reflect.DeepEqual(cfg.Metadata, metadataAllSet("0")))
+	require_True(t, reflect.DeepEqual(cfg.Metadata, metadataAtLevel("0")))
 }
 
 type server struct {
@@ -379,9 +418,7 @@ func TestJetStreamMetadataMutations(t *testing.T) {
 }
 
 func validateMetadata(metadata map[string]string, expectedFeatureLevel string) bool {
-	return metadata[JSCreatedVersionMetadataKey] == VERSION ||
-		metadata[JSCreatedLevelMetadataKey] == strconv.Itoa(JSApiLevel) ||
-		metadata[JSRequiredLevelMetadataKey] == expectedFeatureLevel ||
+	return metadata[JSRequiredLevelMetadataKey] == expectedFeatureLevel ||
 		metadata[JSServerVersionMetadataKey] == VERSION ||
 		metadata[JSServerLevelMetadataKey] == strconv.Itoa(JSApiLevel)
 }
@@ -610,4 +647,162 @@ func restoreEmptyStream(t *testing.T, nc *nats.Conn, replicas int) {
 	err = json.Unmarshal(msg.Data, &cresp)
 	require_NoError(t, err)
 	require_True(t, reflect.DeepEqual(cresp.Config.Metadata, expectedMetadata))
+}
+
+func TestJetStreamApiErrorOnRequiredApiLevel(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc := clientConnectToServer(t, s)
+	defer nc.Close()
+
+	var subs []*subscription
+	s.getJetStream().apiSubs.All(&subs)
+	require_True(t, len(subs) > 0)
+	for _, sub := range subs {
+		apiSubject := string(sub.subject)
+		t.Run(apiSubject, func(t *testing.T) {
+			req := nats.NewMsg(apiSubject)
+			req.Header.Set("Nats-Required-Api-Level", strconv.Itoa(math.MaxInt))
+			msg, err := nc.RequestMsg(req, time.Second)
+			require_NoError(t, err)
+
+			var resp ApiResponse
+			require_NoError(t, json.Unmarshal(msg.Data, &resp))
+			require_True(t, resp.Error != nil)
+			// Peer remove, stepdown or cancel move is not supported if not clustered.
+			if strings.Contains(apiSubject, ".STEPDOWN.") ||
+				strings.Contains(apiSubject, ".PEER.") ||
+				strings.Contains(apiSubject, ".CANCEL_MOVE.") {
+				require_Error(t, resp.Error, NewJSClusterRequiredError())
+			} else {
+				require_Error(t, resp.Error, NewJSRequiredApiLevelError())
+			}
+		})
+	}
+}
+
+func TestJetStreamApiErrorOnRequiredApiLevelDirectGet(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:        "TEST",
+		Subjects:    []string{"foo"},
+		AllowDirect: true,
+	})
+	require_NoError(t, err)
+
+	req := nats.NewMsg(fmt.Sprintf(JSDirectMsgGetT, "TEST"))
+	req.Header.Set("Nats-Required-Api-Level", strconv.Itoa(math.MaxInt))
+	msg, err := nc.RequestMsg(req, time.Second)
+	require_NoError(t, err)
+	require_Equal(t, msg.Header.Get("Status"), "412")
+	require_Equal(t, msg.Header.Get("Description"), "Required Api Level")
+
+	req = nats.NewMsg(fmt.Sprintf(JSDirectGetLastBySubjectT, "TEST", "foo"))
+	req.Header.Set("Nats-Required-Api-Level", strconv.Itoa(math.MaxInt))
+	msg, err = nc.RequestMsg(req, time.Second)
+	require_NoError(t, err)
+	require_Equal(t, msg.Header.Get("Status"), "412")
+	require_Equal(t, msg.Header.Get("Description"), "Required Api Level")
+}
+
+func TestJetStreamApiErrorOnRequiredApiLevelPullConsumerNextMsg(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+	nc, js := jsClientConnect(t, s)
+	defer nc.Close()
+
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name:        "TEST",
+		Subjects:    []string{"foo"},
+		AllowDirect: true,
+	})
+	require_NoError(t, err)
+
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{Durable: "CONSUMER"})
+	require_NoError(t, err)
+
+	req := nats.NewMsg(fmt.Sprintf(JSApiRequestNextT, "TEST", "CONSUMER"))
+	req.Header.Set("Nats-Required-Api-Level", strconv.Itoa(math.MaxInt))
+	msg, err := nc.RequestMsg(req, time.Second)
+	require_NoError(t, err)
+	require_Equal(t, msg.Header.Get("Status"), "412")
+	require_Equal(t, msg.Header.Get("Description"), "Required Api Level")
+}
+
+func TestJetStreamUnsupportedAssignmentWithUnknownEnum(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	cbuf := []byte(`{"name":"C","stream":"S","consumer":{"durable_name":"C","ack_policy":"unknown","max_deliver":-1,"metadata":{"_nats.req.level":"1000"}},"group":{"name":"G","peers":["A"]}}`)
+	ca, err := decodeConsumerAssignment(cbuf)
+	require_NoError(t, err)
+	require_NotNil(t, ca.unsupported)
+	require_Equal(t, ca.unsupported.reason, `unsupported - config error: invalid value "unknown" for field "ack_policy"`)
+	require_Equal(t, ca.Config.Durable, "C")
+	require_Equal(t, ca.Config.MaxDeliver, -1)
+	require_Equal(t, getRequiredApiLevel(ca.Config.Metadata), "1000")
+
+	sbuf := []byte(`{"stream":{"name":"S","retention":"unknown","max_msgs":10,"metadata":{"_nats.req.level":"1000"}},"group":{"name":"G","peers":["A"]}}`)
+	sa, err := decodeStreamAssignment(s, sbuf)
+	require_NoError(t, err)
+	require_NotNil(t, sa.unsupported)
+	require_Equal(t, sa.unsupported.reason, `unsupported - config error: invalid value "unknown" for field "retention"`)
+	require_Equal(t, sa.Config.Name, "S")
+	require_Equal(t, sa.Config.MaxMsgs, 10)
+	require_Equal(t, getRequiredApiLevel(sa.Config.Metadata), "1000")
+
+	// A field that fails to decode is left unset, even if part of it decoded.
+	sbuf = []byte(`{"stream":{"name":"S","mirror":{"name":"M","opt_start_seq":"x"}},"group":{"name":"G","peers":["A"]}}`)
+	sa, err = decodeStreamAssignment(s, sbuf)
+	require_NoError(t, err)
+	require_NotNil(t, sa.unsupported)
+	require_Equal(t, sa.unsupported.reason, `unsupported - config error: invalid value for field "mirror"`)
+	require_Equal(t, sa.Config.Name, "S")
+	require_True(t, sa.Config.Mirror == nil)
+
+	// An unknown storage type falls back to file storage, so the config can still be marshaled.
+	sbuf = []byte(`{"stream":{"name":"S","storage":"unknown"},"group":{"name":"G","peers":["A"]}}`)
+	sa, err = decodeStreamAssignment(s, sbuf)
+	require_NoError(t, err)
+	require_NotNil(t, sa.unsupported)
+	require_Equal(t, sa.unsupported.reason, `unsupported - config error: invalid value "unknown" for field "storage"`)
+	require_Equal(t, sa.Config.Storage, FileStorage)
+	_, err = json.Marshal(sa.Config)
+	require_NoError(t, err)
+
+	// A config that isn't an object still fails to decode.
+	_, err = decodeConsumerAssignment([]byte(`{"name":"C","stream":"S","consumer":"invalid"}`))
+	require_Error(t, err)
+}
+
+func TestJetStreamUnsupportedAssignmentProposalKeepsConfig(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	scfg := `{"name":"S","storage":"unknown","unknown":true}`
+	sa, err := decodeStreamAssignment(s, fmt.Appendf(nil, `{"stream":%s,"group":{"name":"G","peers":["A"],"store":"file"}}`, scfg))
+	require_NoError(t, err)
+	require_NotNil(t, sa.unsupported)
+	for _, buf := range [][]byte{encodeAddStreamAssignment(sa), encodeUpdateStreamAssignment(sa), encodeDeleteStreamAssignment(sa)} {
+		nsa, err := decodeStreamAssignment(s, buf[1:])
+		require_NoError(t, err)
+		require_Equal(t, string(nsa.ConfigJSON), scfg)
+	}
+
+	ccfg := `{"durable_name":"C","ack_policy":"unknown","unknown":true}`
+	ca, err := decodeConsumerAssignment(fmt.Appendf(nil, `{"name":"C","stream":"S","consumer":%s,"group":{"name":"G","peers":["A"],"store":"file"}}`, ccfg))
+	require_NoError(t, err)
+	require_NotNil(t, ca.unsupported)
+	for _, buf := range [][]byte{encodeAddConsumerAssignment(ca), encodeDeleteConsumerAssignment(ca)} {
+		nca, err := decodeConsumerAssignment(buf[1:])
+		require_NoError(t, err)
+		require_Equal(t, string(nca.ConfigJSON), ccfg)
+	}
+	nca, err := decodeConsumerAssignmentCompressed(encodeAddConsumerAssignmentCompressed(ca)[1:])
+	require_NoError(t, err)
+	require_Equal(t, string(nca.ConfigJSON), ccfg)
 }

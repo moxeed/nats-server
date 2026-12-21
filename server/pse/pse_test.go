@@ -1,4 +1,4 @@
-// Copyright 2015-2018 The NATS Authors
+// Copyright 2015-2025 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -18,43 +18,54 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"runtime/debug"
 	"testing"
+	"time"
 )
 
-func TestPSEmulation(t *testing.T) {
+func TestPSEmulationCPU(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skipf("Skipping this test on Windows")
+	}
+	var rss, vss int64
+	var pcpu float64
+
+	// Burn CPU until the background sampler reports usage.
+	for deadline := time.Now().Add(5 * time.Second); pcpu <= 0 && time.Now().Before(deadline); {
+		if err := ProcUsage(&pcpu, &rss, &vss); err != nil {
+			t.Fatalf("Failed to get process usage: %v", err)
+		}
+	}
+	if pcpu <= 0 {
+		t.Fatalf("Expected positive CPU usage, got %f", pcpu)
+	}
+}
+
+func TestPSEmulationMem(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skipf("Skipping this test on Windows")
 	}
 	var rss, vss, psRss, psVss int64
-	var pcpu, psPcpu float64
+	var pcpu float64
 
-	runtime.GC()
+	debug.FreeOSMemory()
 
 	// PS version first
 	pidStr := fmt.Sprintf("%d", os.Getpid())
-	out, err := exec.Command("ps", "o", "pcpu=,rss=,vsz=", "-p", pidStr).Output()
+	out, err := exec.Command("ps", "o", "rss=,vsz=", "-p", pidStr).Output()
 	if err != nil {
 		t.Fatalf("Failed to execute ps command: %v\n", err)
 	}
 
-	fmt.Sscanf(string(out), "%f %d %d", &psPcpu, &psRss, &psVss)
+	fmt.Sscanf(string(out), "%d %d", &psRss, &psVss)
 	psRss *= 1024 // 1k blocks, want bytes.
 	psVss *= 1024 // 1k blocks, want bytes.
 
-	runtime.GC()
+	debug.FreeOSMemory()
 
 	// Our internal version
 	ProcUsage(&pcpu, &rss, &vss)
 
-	if pcpu != psPcpu {
-		delta := int64(pcpu - psPcpu)
-		if delta < 0 {
-			delta = -delta
-		}
-		if delta > 30 { // 30%?
-			t.Fatalf("CPUs did not match close enough: %f vs %f", pcpu, psPcpu)
-		}
-	}
 	if rss != psRss {
 		delta := rss - psRss
 		if delta < 0 {

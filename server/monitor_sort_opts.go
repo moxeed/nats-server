@@ -1,4 +1,4 @@
-// Copyright 2013-2018 The NATS Authors
+// Copyright 2013-2025 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -49,65 +49,110 @@ const (
 )
 
 // Individual sort options provide the Less for sort.Interface. Len and Swap are on cList.
+// Ties are broken by cid, so the order is the same on every call, e.g. when paging.
 // CID
-type byCid struct{ ConnInfos }
+type SortByCid struct{ ConnInfos }
 
-func (l byCid) Less(i, j int) bool { return l.ConnInfos[i].Cid < l.ConnInfos[j].Cid }
+func (l SortByCid) Less(i, j int) bool { return l.ConnInfos[i].Cid < l.ConnInfos[j].Cid }
 
 // Number of Subscriptions
-type bySubs struct{ ConnInfos }
+type SortBySubs struct{ ConnInfos }
 
-func (l bySubs) Less(i, j int) bool { return l.ConnInfos[i].NumSubs < l.ConnInfos[j].NumSubs }
+func (l SortBySubs) Less(i, j int) bool {
+	ci, cj := l.ConnInfos[i], l.ConnInfos[j]
+	if ci.NumSubs != cj.NumSubs {
+		return ci.NumSubs < cj.NumSubs
+	}
+	return SortByCid(l).Less(i, j)
+}
 
 // Pending Bytes
-type byPending struct{ ConnInfos }
+type SortByPending struct{ ConnInfos }
 
-func (l byPending) Less(i, j int) bool { return l.ConnInfos[i].Pending < l.ConnInfos[j].Pending }
+func (l SortByPending) Less(i, j int) bool {
+	ci, cj := l.ConnInfos[i], l.ConnInfos[j]
+	if ci.Pending != cj.Pending {
+		return ci.Pending < cj.Pending
+	}
+	return SortByCid(l).Less(i, j)
+}
 
 // Outbound Msgs
-type byOutMsgs struct{ ConnInfos }
+type SortByOutMsgs struct{ ConnInfos }
 
-func (l byOutMsgs) Less(i, j int) bool { return l.ConnInfos[i].OutMsgs < l.ConnInfos[j].OutMsgs }
+func (l SortByOutMsgs) Less(i, j int) bool {
+	ci, cj := l.ConnInfos[i], l.ConnInfos[j]
+	if ci.OutMsgs != cj.OutMsgs {
+		return ci.OutMsgs < cj.OutMsgs
+	}
+	return SortByCid(l).Less(i, j)
+}
 
 // Inbound Msgs
-type byInMsgs struct{ ConnInfos }
+type SortByInMsgs struct{ ConnInfos }
 
-func (l byInMsgs) Less(i, j int) bool { return l.ConnInfos[i].InMsgs < l.ConnInfos[j].InMsgs }
+func (l SortByInMsgs) Less(i, j int) bool {
+	ci, cj := l.ConnInfos[i], l.ConnInfos[j]
+	if ci.InMsgs != cj.InMsgs {
+		return ci.InMsgs < cj.InMsgs
+	}
+	return SortByCid(l).Less(i, j)
+}
 
 // Outbound Bytes
-type byOutBytes struct{ ConnInfos }
+type SortByOutBytes struct{ ConnInfos }
 
-func (l byOutBytes) Less(i, j int) bool { return l.ConnInfos[i].OutBytes < l.ConnInfos[j].OutBytes }
+func (l SortByOutBytes) Less(i, j int) bool {
+	ci, cj := l.ConnInfos[i], l.ConnInfos[j]
+	if ci.OutBytes != cj.OutBytes {
+		return ci.OutBytes < cj.OutBytes
+	}
+	return SortByCid(l).Less(i, j)
+}
 
 // Inbound Bytes
-type byInBytes struct{ ConnInfos }
+type SortByInBytes struct{ ConnInfos }
 
-func (l byInBytes) Less(i, j int) bool { return l.ConnInfos[i].InBytes < l.ConnInfos[j].InBytes }
+func (l SortByInBytes) Less(i, j int) bool {
+	ci, cj := l.ConnInfos[i], l.ConnInfos[j]
+	if ci.InBytes != cj.InBytes {
+		return ci.InBytes < cj.InBytes
+	}
+	return SortByCid(l).Less(i, j)
+}
 
 // Last Activity
-type byLast struct{ ConnInfos }
+type SortByLast struct{ ConnInfos }
 
-func (l byLast) Less(i, j int) bool {
-	return l.ConnInfos[i].LastActivity.UnixNano() < l.ConnInfos[j].LastActivity.UnixNano()
+func (l SortByLast) Less(i, j int) bool {
+	lasti, lastj := l.ConnInfos[i].LastActivity.UnixNano(), l.ConnInfos[j].LastActivity.UnixNano()
+	if lasti != lastj {
+		return lasti < lastj
+	}
+	return SortByCid(l).Less(i, j)
 }
 
 // Idle time
-type byIdle struct {
+type SortByIdle struct {
 	ConnInfos
 	now time.Time
 }
 
-func (l byIdle) Less(i, j int) bool {
-	return l.now.Sub(l.ConnInfos[i].LastActivity) < l.now.Sub(l.ConnInfos[j].LastActivity)
+func (l SortByIdle) Less(i, j int) bool {
+	idlei, idlej := l.now.Sub(l.ConnInfos[i].LastActivity), l.now.Sub(l.ConnInfos[j].LastActivity)
+	if idlei != idlej {
+		return idlei < idlej
+	}
+	return SortByCid{l.ConnInfos}.Less(i, j)
 }
 
 // Uptime
-type byUptime struct {
+type SortByUptime struct {
 	ConnInfos
 	now time.Time
 }
 
-func (l byUptime) Less(i, j int) bool {
+func (l SortByUptime) Less(i, j int) bool {
 	ci := l.ConnInfos[i]
 	cj := l.ConnInfos[j]
 	var upi, upj time.Duration
@@ -121,29 +166,45 @@ func (l byUptime) Less(i, j int) bool {
 	} else {
 		upj = cj.Stop.Sub(cj.Start)
 	}
-	return upi < upj
+	if upi != upj {
+		return upi < upj
+	}
+	return SortByCid{l.ConnInfos}.Less(i, j)
 }
 
 // Stop
-type byStop struct{ ConnInfos }
+type SortByStop struct{ ConnInfos }
 
-func (l byStop) Less(i, j int) bool {
+func (l SortByStop) Less(i, j int) bool {
 	ciStop := l.ConnInfos[i].Stop
 	cjStop := l.ConnInfos[j].Stop
-	return ciStop.Before(*cjStop)
+	if !ciStop.Equal(*cjStop) {
+		return ciStop.Before(*cjStop)
+	}
+	return SortByCid(l).Less(i, j)
 }
 
 // Reason
-type byReason struct{ ConnInfos }
+type SortByReason struct{ ConnInfos }
 
-func (l byReason) Less(i, j int) bool {
-	return l.ConnInfos[i].Reason < l.ConnInfos[j].Reason
+func (l SortByReason) Less(i, j int) bool {
+	ci, cj := l.ConnInfos[i], l.ConnInfos[j]
+	if ci.Reason != cj.Reason {
+		return ci.Reason < cj.Reason
+	}
+	return SortByCid(l).Less(i, j)
 }
 
 // RTT - Default is descending
-type byRTT struct{ ConnInfos }
+type SortByRTT struct{ ConnInfos }
 
-func (l byRTT) Less(i, j int) bool { return l.ConnInfos[i].rtt < l.ConnInfos[j].rtt }
+func (l SortByRTT) Less(i, j int) bool {
+	ci, cj := l.ConnInfos[i], l.ConnInfos[j]
+	if ci.rtt != cj.rtt {
+		return ci.rtt < cj.rtt
+	}
+	return SortByCid(l).Less(i, j)
+}
 
 // IsValid determines if a sort option is valid
 func (s SortOpt) IsValid() bool {

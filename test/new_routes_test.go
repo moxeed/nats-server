@@ -1,4 +1,4 @@
-// Copyright 2018-2022 The NATS Authors
+// Copyright 2018-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"regexp"
 	"testing"
 	"time"
 
@@ -58,6 +59,189 @@ func TestNewRouteInfoOnConnect(t *testing.T) {
 	if !info.LNOC {
 		t.Fatalf("Expected to have leafnode origin cluster support")
 	}
+	if !info.LNOCU {
+		t.Fatalf("Expected to have leafnode origin cluster in unsub protocol support")
+	}
+}
+
+func TestNewRouteLNImpliesLeafNodeOriginSupport(t *testing.T) {
+	t.Run("CONNECT", func(t *testing.T) {
+		s, opts := runNewRouteServer(t)
+		defer s.Shutdown()
+
+		rc := createRouteConn(t, opts.Cluster.Host, opts.Cluster.Port)
+		defer rc.Close()
+		checkInfoMsg(t, rc)
+		send, expect := sendCommand(t, rc), expectCommand(t, rc)
+		send(`CONNECT {"name":"LN-CONNECT","cluster":"xyz","ln":true}` + "\r\n")
+		send("LS+ leaf $G foo\r\nLS- leaf $G foo\r\nPING\r\n")
+		expect(pongRe)
+	})
+
+	t.Run("INFO", func(t *testing.T) {
+		s, opts := runNewRouteServer(t)
+		defer s.Shutdown()
+
+		rc := createRouteConn(t, opts.Cluster.Host, opts.Cluster.Port)
+		defer rc.Close()
+		info := checkInfoMsg(t, rc)
+		routeSend, routeExpect := setupRouteEx(t, rc, opts, "LN-INFO")
+		info.ID, info.Name = "LN-INFO", ""
+		info.LN, info.LNOC, info.LNOCU = true, false, false
+		b, err := json.Marshal(info)
+		if err != nil {
+			t.Fatalf("Could not marshal test route info: %v", err)
+		}
+		routeSend(fmt.Sprintf("INFO %s\r\n", b))
+		routeSend("LS+ leaf $G foo\r\nLS- leaf $G foo\r\nPING\r\n")
+		routeExpect(pongRe)
+	})
+}
+
+func TestNewRouteLNLeafInterestProtocol(t *testing.T) {
+	hubConf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		cluster { name: xyz, listen: 127.0.0.1:-1 }
+		leafnodes { listen: 127.0.0.1:-1, no_advertise: true }
+		no_sys_acc: true
+	`))
+	hub, opts := RunServerWithConfig(hubConf)
+	defer hub.Shutdown()
+
+	leafConf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		leafnodes { remotes: [{url: "nats-leaf://127.0.0.1:%d"}] }
+		no_sys_acc: true
+	`, opts.LeafNode.Port)))
+	leaf, _ := RunServerWithConfig(leafConf)
+	defer leaf.Shutdown()
+	checkLeafNodeConnected(t, hub)
+
+	lnSubRe := regexp.MustCompile(`LS\+\s+_\s+([^\s]+)\s+([^\s]+)\s*([^\s]+)?\s*(\d+)?\r\n`)
+	lnUnsubRe := regexp.MustCompile(`LS\-\s+_\s+([^\s]+)\s+([^\s]+)\s*([^\s]+)?\r\n`)
+
+	for _, test := range []struct {
+		name    string
+		ln      bool
+		subRe   *regexp.Regexp
+		unsubRe *regexp.Regexp
+	}{
+		{"LN", true, lnSubRe, lnUnsubRe},
+		{"pre-LN", false, rsubRe, runsubRe},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			nc, err := nats.Connect(leaf.ClientURL())
+			if err != nil {
+				t.Fatalf("Unexpected client connect error: %v", err)
+			}
+			defer nc.Close()
+			sub, err := nc.SubscribeSync("foo")
+			if err != nil {
+				t.Fatalf("Unexpected subscribe error: %v", err)
+			}
+			if err := nc.Flush(); err != nil {
+				t.Fatalf("Unexpected flush error: %v", err)
+			}
+			checkSubInterest(t, hub, "$G", "foo", time.Second)
+
+			rc := createRouteConn(t, opts.Cluster.Host, opts.Cluster.Port)
+			defer rc.Close()
+			routeID := "LN-PROTO-" + test.name
+			routeSend, routeExpect := setupRouteEx(t, rc, opts, routeID)
+			info := checkInfoMsg(t, rc)
+			info.ID, info.Name, info.LN = routeID, "", test.ln
+			b, err := json.Marshal(info)
+			if err != nil {
+				t.Fatalf("Could not marshal test route info: %v", err)
+			}
+			routeSend(fmt.Sprintf("INFO %s\r\n", b))
+			routeExpect(test.subRe)
+
+			if err := sub.Unsubscribe(); err != nil {
+				t.Fatalf("Unexpected unsubscribe error: %v", err)
+			}
+			routeExpect(test.unsubRe)
+		})
+	}
+}
+
+func TestNewRouteLNIsolatedLeafInterest(t *testing.T) {
+	hub1Conf := createConfFile(t, []byte(`
+		listen: 127.0.0.1:-1
+		cluster { name: xyz, listen: 127.0.0.1:-1 }
+		leafnodes { listen: 127.0.0.1:-1, no_advertise: true }
+		no_sys_acc: true
+	`))
+	hub1, hub1Opts := RunServerWithConfig(hub1Conf)
+	defer hub1.Shutdown()
+
+	hub2Conf := createConfFile(t, []byte(fmt.Sprintf(`
+		listen: 127.0.0.1:-1
+		cluster {
+			name: xyz
+			listen: 127.0.0.1:-1
+			routes: ["nats-route://127.0.0.1:%d"]
+		}
+		leafnodes { listen: 127.0.0.1:-1, no_advertise: true }
+		no_sys_acc: true
+	`, hub1Opts.Cluster.Port)))
+	hub2, hub2Opts := RunServerWithConfig(hub2Conf)
+	defer hub2.Shutdown()
+	checkClusterFormed(t, hub1, hub2)
+
+	startLeaf := func(name string, isolated bool) *server.Server {
+		t.Helper()
+		conf := createConfFile(t, []byte(fmt.Sprintf(`
+			server_name: %s
+			listen: 127.0.0.1:-1
+			leafnodes {
+				remotes: [{
+					url: "nats-leaf://127.0.0.1:%d"
+					request_isolation: %v
+				}]
+			}
+			no_sys_acc: true
+		`, name, hub2Opts.LeafNode.Port, isolated)))
+		leaf, _ := RunServerWithConfig(conf)
+		return leaf
+	}
+
+	normalLeaf := startLeaf("NORMAL", false)
+	defer normalLeaf.Shutdown()
+	isolatedLeaf := startLeaf("ISOLATED", true)
+	defer isolatedLeaf.Shutdown()
+	checkLeafNodeConnected(t, normalLeaf)
+	checkLeafNodeConnected(t, isolatedLeaf)
+
+	// Use a raw leaf connection with no cluster in CONNECT. Its interest must
+	// cross the hub route as LS+ with the no-origin sentinel so the second hub retains leaf provenance.
+	source := createLeafConn(t, hub1Opts.LeafNode.Host, hub1Opts.LeafNode.Port)
+	defer source.Close()
+	checkInfoMsg(t, source)
+	sourceSend := sendCommand(t, source)
+	sourceSend("CONNECT {}\r\nLS+ eastwest\r\n")
+
+	checkSubInterest(t, hub2, "$G", "eastwest", time.Second)
+	checkSubInterest(t, normalLeaf, "$G", "eastwest", time.Second)
+	isolatedAcc, err := isolatedLeaf.LookupAccount("$G")
+	if err != nil {
+		t.Fatalf("Could not lookup isolated leaf account: %v", err)
+	}
+	if isolatedAcc.SubscriptionInterest("eastwest") {
+		t.Fatal("Isolated leaf unexpectedly received routed leaf interest")
+	}
+
+	sourceSend("LS- eastwest\r\n")
+	checkFor(t, time.Second, 10*time.Millisecond, func() error {
+		acc, err := normalLeaf.LookupAccount("$G")
+		if err != nil {
+			return err
+		}
+		if acc.SubscriptionInterest("eastwest") {
+			return fmt.Errorf("normal leaf still has east-west interest")
+		}
+		return nil
+	})
 }
 
 func TestNewRouteHeaderSupport(t *testing.T) {
@@ -1713,28 +1897,93 @@ func TestNewRouteLeafNodeOriginSupport(t *testing.T) {
 	info.ID = routeID
 	info.Name = ""
 	info.LNOC = true
+	// Overwrite to false to check that we are getting LS- without origin
+	// if we are an old server. LN implies LNOCU, so clear it too.
+	info.LNOCU = false
+	info.LN = false
 	b, err := json.Marshal(info)
 	if err != nil {
 		t.Fatalf("Could not marshal test route info: %v", err)
 	}
 
 	routeSend(fmt.Sprintf("INFO %s\r\n", b))
-	routeExpect(rsubRe)
+	routeExpect(rlsubRe)
 	pingPong()
 
-	// Make sure it can process and LS+
-	routeSend("LS+ ln1 $G foo\r\n")
-	pingPong()
+	sendLSProtosFromRoute := func(lnocu bool) {
+		t.Helper()
 
-	if !gacc.SubscriptionInterest("foo") {
-		t.Fatalf("Expected interest on \"foo\"")
+		// Make sure it can process and LS+
+		routeSend("LS+ ln1 $G foo\r\n")
+		pingPong()
+
+		// Check interest is registered on remote server.
+		if !gacc.SubscriptionInterest("foo") {
+			t.Fatalf("Expected interest on \"foo\"")
+		}
+
+		// This should not have been sent to the leafnode since same origin cluster.
+		time.Sleep(10 * time.Millisecond)
+		if lgacc.SubscriptionInterest("foo") {
+			t.Fatalf("Did not expect interest on \"foo\"")
+		}
+
+		// Now unsub. Either act as an old server that does not support origin
+		// in the LS- or as a new server.
+		if lnocu {
+			routeSend("LS- ln1 $G foo\r\n")
+		} else {
+			routeSend("LS- $G foo\r\n")
+		}
+		pingPong()
+
+		// Interest should be gone.
+		if gacc.SubscriptionInterest("foo") {
+			t.Fatalf("Expected no interest on \"foo\"")
+		}
+
+		// Make sure we did not incorrectly send an interest to the leaf.
+		time.Sleep(10 * time.Millisecond)
+		if lgacc.SubscriptionInterest("foo") {
+			t.Fatalf("Did not expect interest on \"foo\"")
+		}
+
+		// Repeat with a queue.
+		routeSend("LS+ ln1 $G foo bar 1\r\n")
+		pingPong()
+
+		if !gacc.SubscriptionInterest("foo") {
+			t.Fatalf("Expected interest on \"foo\"")
+		}
+
+		// This should not have been sent to the leafnode since same origin cluster.
+		time.Sleep(10 * time.Millisecond)
+		if lgacc.SubscriptionInterest("foo") {
+			t.Fatalf("Did not expect interest on \"foo\"")
+		}
+
+		// Now unsub.
+		if lnocu {
+			routeSend("LS- ln1 $G foo bar\r\n")
+		} else {
+			routeSend("LS- $G foo bar\r\n")
+		}
+		pingPong()
+
+		// Subscription should be gone.
+		if gacc.SubscriptionInterest("foo") {
+			t.Fatalf("Expected no interest on \"foo\"")
+		}
+
+		// Make sure we did not incorrectly send an interest to the leaf.
+		time.Sleep(10 * time.Millisecond)
+		if lgacc.SubscriptionInterest("foo") {
+			t.Fatalf("Did not expect interest on \"foo\"")
+		}
 	}
 
-	// This should not have been sent to the leafnode since same origin cluster.
-	time.Sleep(10 * time.Millisecond)
-	if lgacc.SubscriptionInterest("foo") {
-		t.Fatalf("Did not expect interest on \"foo\"")
-	}
+	// Check the LS+/- when not supporting origin in LS-
+	sendLSProtosFromRoute(false)
 
 	// Create a connection on the leafnode server.
 	nc, err := nats.Connect(ln.ClientURL())
@@ -1778,6 +2027,61 @@ func TestNewRouteLeafNodeOriginSupport(t *testing.T) {
 	if n, _, _ := sub.Pending(); n != 0 {
 		t.Fatalf("Should not have received the message on bar")
 	}
+
+	// Now unsubscribe, we should receive an LS- without origin.
+	sub.Unsubscribe()
+	routeExpect(lunsubRe)
+
+	// Quick check for queues
+	sub, _ = nc.QueueSubscribeSync("baz", "bat")
+	// Let it propagate to the main server
+	checkFor(t, time.Second, 10*time.Millisecond, func() error {
+		if !gacc.SubscriptionInterest("baz") {
+			return fmt.Errorf("No interest")
+		}
+		return nil
+	})
+	// For "baz"
+	routeExpect(rlsubRe)
+	sub.Unsubscribe()
+	routeExpect(lunsubRe)
+
+	// Restart our routed server, but this time indicate support
+	// for LS- with origin cluster.
+	rc.Close()
+	rc = createRouteConn(t, opts.Cluster.Host, opts.Cluster.Port)
+	defer rc.Close()
+
+	routeSend, routeExpect = setupRouteEx(t, rc, opts, routeID)
+
+	info = checkInfoMsg(t, rc)
+	info.ID = routeID
+	info.Name = ""
+	// These should be already set to true since the server that sends the
+	// INFO has them enabled, but just be explicit.
+	info.LNOC = true
+	info.LNOCU = true
+	b, err = json.Marshal(info)
+	if err != nil {
+		t.Fatalf("Could not marshal test route info: %v", err)
+	}
+
+	routeSend(fmt.Sprintf("INFO %s\r\n", b))
+	routeExpect(rlsubRe)
+	pingPong()
+
+	// Check the LS+/LS-
+	sendLSProtosFromRoute(true)
+
+	sub, _ = nc.SubscribeSync("bar")
+	routeExpect(rlsubRe)
+	sub.Unsubscribe()
+	routeExpect(rlunsubRe)
+
+	sub, _ = nc.QueueSubscribeSync("baz", "bat")
+	routeExpect(rlsubRe)
+	sub.Unsubscribe()
+	routeExpect(rlunsubRe)
 }
 
 // Check that real duplicate subscription (that is, sent by client with same sid)

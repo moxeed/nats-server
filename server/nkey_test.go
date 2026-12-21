@@ -1,4 +1,4 @@
-// Copyright 2018 The NATS Authors
+// Copyright 2018-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -15,14 +15,14 @@ package server
 
 import (
 	"bufio"
-	crand "crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	mrand "math/rand"
 	"strings"
 	"testing"
-	"time"
+
+	crand "crypto/rand"
+	mrand "math/rand/v2"
 
 	"github.com/nats-io/nkeys"
 )
@@ -255,7 +255,7 @@ func BenchmarkCryptoRandGeneration(b *testing.B) {
 
 func BenchmarkMathRandGeneration(b *testing.B) {
 	data := make([]byte, 16)
-	prng := mrand.New(mrand.NewSource(time.Now().UnixNano()))
+	prng := mrand.NewChaCha8([32]byte{42})
 	for i := 0; i < b.N; i++ {
 		prng.Read(data)
 	}
@@ -264,7 +264,7 @@ func BenchmarkMathRandGeneration(b *testing.B) {
 func BenchmarkNonceGeneration(b *testing.B) {
 	data := make([]byte, nonceRawLen)
 	b64 := make([]byte, nonceLen)
-	prand := mrand.New(mrand.NewSource(time.Now().UnixNano()))
+	prand := mrand.NewChaCha8([32]byte{42})
 	for i := 0; i < b.N; i++ {
 		prand.Read(data)
 		base64.RawURLEncoding.Encode(b64, data)

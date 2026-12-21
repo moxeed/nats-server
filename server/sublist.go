@@ -1,4 +1,4 @@
-// Copyright 2016-2024 The NATS Authors
+// Copyright 2016-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -16,6 +16,8 @@ package server
 import (
 	"bytes"
 	"errors"
+	"iter"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,7 +60,12 @@ const (
 type SublistResult struct {
 	psubs []*subscription
 	qsubs [][]*subscription // don't make this a map, too expensive to iterate
+	qwn   []int             // number of weighted remote qsubs at the front of each queue group
 }
+
+// SublistFilter is a function that is used to decide if a subscription should
+// be returned by the Filter() call.
+type SublistFilter func(sub *subscription) bool
 
 // A Sublist stores and efficiently retrieves subscriptions.
 type Sublist struct {
@@ -120,6 +127,18 @@ func NewSublist(enableCache bool) *Sublist {
 	return &Sublist{root: newLevel()}
 }
 
+// NewSublistForServer will create a default sublist with caching enabled determined
+// by the server options.
+func NewSublistForServer(srv *Server) *Sublist {
+	if srv == nil {
+		return NewSublistNoCache() // Probably just unit tests.
+	}
+	if opts := srv.getOpts(); opts != nil {
+		return NewSublist(!opts.NoSublistCache)
+	}
+	return NewSublistNoCache()
+}
+
 // NewSublistWithCache will create a default sublist with caching enabled.
 func NewSublistWithCache() *Sublist {
 	return NewSublist(true)
@@ -162,7 +181,9 @@ func (s *Sublist) registerNotification(subject, queue string, notify chan<- bool
 	}
 
 	var hasInterest bool
-	r := s.Match(subject)
+	// Match under the lock so a concurrent insert or remove can't be missed.
+	s.Lock()
+	r := s.matchNoLock(subject)
 
 	if len(r.psubs)+len(r.qsubs) > 0 {
 		if queue == _EMPTY_ {
@@ -186,7 +207,6 @@ func (s *Sublist) registerNotification(subject, queue string, notify chan<- bool
 	key := keyFromSubjectAndQueue(subject, queue)
 	var err error
 
-	s.Lock()
 	if s.notify == nil {
 		s.notify = &notifyMaps{
 			insert: make(map[string][]chan<- bool),
@@ -355,16 +375,6 @@ func (s *Sublist) chkForRemoveNotification(subject, queue string) {
 func (s *Sublist) Insert(sub *subscription) error {
 	// copy the subject since we hold this and this might be part of a large byte slice.
 	subject := string(sub.subject)
-	tsa := [32]string{}
-	tokens := tsa[:0]
-	start := 0
-	for i := 0; i < len(subject); i++ {
-		if subject[i] == btsep {
-			tokens = append(tokens, subject[start:i])
-			start = i + 1
-		}
-	}
-	tokens = append(tokens, subject[start:])
 
 	s.Lock()
 
@@ -372,7 +382,7 @@ func (s *Sublist) Insert(sub *subscription) error {
 	var n *node
 	l := s.root
 
-	for _, t := range tokens {
+	for t := range strings.SplitSeq(subject, tsep) {
 		lt := len(t)
 		if lt == 0 || sfwc {
 			s.Unlock()
@@ -462,6 +472,7 @@ func copyResult(r *SublistResult) *SublistResult {
 		nqr := append([]*subscription(nil), qr...)
 		nr.qsubs = append(nr.qsubs, nqr)
 	}
+	nr.qwn = append([]int(nil), r.qwn...)
 	return nr
 }
 
@@ -472,13 +483,28 @@ func (r *SublistResult) addSubToResult(sub *subscription) *SublistResult {
 	if sub.queue == nil {
 		nr.psubs = append(nr.psubs, sub)
 	} else {
-		if i := findQSlot(sub.queue, nr.qsubs); i >= 0 {
-			nr.qsubs[i] = append(nr.qsubs[i], sub)
-		} else {
-			nr.qsubs = append(nr.qsubs, []*subscription{sub})
+		i := findQSlot(sub.queue, nr.qsubs)
+		if i < 0 {
+			i = len(nr.qsubs)
+			nr.qsubs = append(nr.qsubs, nil)
 		}
+		nr.addQSub(i, sub)
 	}
 	return nr
+}
+
+// Adds a queue sub to queue group i, keeping weighted remote qsubs at the front.
+func (r *SublistResult) addQSub(i int, sub *subscription) {
+	r.qsubs[i] = append(r.qsubs[i], sub)
+	if qsubWeight(sub) == 1 {
+		return
+	}
+	for len(r.qwn) <= i {
+		r.qwn = append(r.qwn, 0)
+	}
+	qs, n := r.qsubs[i], r.qwn[i]
+	qs[n], qs[len(qs)-1] = qs[len(qs)-1], qs[n]
+	r.qwn[i]++
 }
 
 // addToCache will add the new entry to the existing cache
@@ -534,6 +560,39 @@ func (s *Sublist) Match(subject string) *SublistResult {
 // It will return a set of results for both normal and queue subscribers.
 func (s *Sublist) MatchBytes(subject []byte) *SublistResult {
 	return s.match(bytesToString(subject), true, true)
+}
+
+// MatchFilter returns the subscriptions that cover the given filter. Unlike
+// Match, wildcards in the filter are not treated as literal tokens, so "foo.>"
+// is covered by "foo.>" or ">" but not by "foo.*". Results are not cached.
+func (s *Sublist) MatchFilter(filter string) *SublistResult {
+	tsa := [32]string{}
+	tokens := tsa[:0]
+	start := 0
+	for i := 0; i < len(filter); i++ {
+		if filter[i] == btsep {
+			if i-start == 0 {
+				return emptyResult
+			}
+			tokens = append(tokens, filter[start:i])
+			start = i + 1
+		}
+	}
+	if start >= len(filter) {
+		return emptyResult
+	}
+	tokens = append(tokens, filter[start:])
+
+	result := &SublistResult{}
+
+	s.RLock()
+	matchFilterLevel(s.root, tokens, result)
+	s.RUnlock()
+
+	if len(result.psubs) == 0 && len(result.qsubs) == 0 {
+		return emptyResult
+	}
+	return result
 }
 
 // HasInterest will return whether or not there is any interest in the subject.
@@ -635,9 +694,10 @@ func (s *Sublist) hasInterest(subject string, doLock bool, np, nq *int) bool {
 	if doLock {
 		s.RLock()
 	}
-	var matched bool
+	var matched, ok bool
 	if s.cache != nil {
-		if r, ok := s.cache[subject]; ok {
+		var r *SublistResult
+		if r, ok = s.cache[subject]; ok {
 			if np != nil && nq != nil {
 				*np += len(r.psubs)
 				for _, qsub := range r.qsubs {
@@ -650,9 +710,9 @@ func (s *Sublist) hasInterest(subject string, doLock bool, np, nq *int) bool {
 	if doLock {
 		s.RUnlock()
 	}
-	if matched {
+	if ok {
 		atomic.AddUint64(&s.cacheHits, 1)
-		return true
+		return matched
 	}
 
 	tsa := [32]string{}
@@ -694,9 +754,44 @@ func (s *Sublist) reduceCacheCount() {
 	s.Unlock()
 }
 
-// Helper function for auto-expanding remote qsubs.
+// Helper function for weighted remote qsubs.
 func isRemoteQSub(sub *subscription) bool {
 	return sub != nil && sub.queue != nil && sub.client != nil && (sub.client.kind == ROUTER || sub.client.kind == LEAF)
+}
+
+// Returns the selection weight of a queue sub.
+// Remote queue subs represent qw members on the remote side.
+func qsubWeight(sub *subscription) uint64 {
+	if isRemoteQSub(sub) {
+		if qw := atomic.LoadInt32(&sub.qw); qw > 1 {
+			return uint64(qw)
+		}
+	}
+	return 1
+}
+
+// Picks a random index into qsubs, weighted by qsubWeight.
+// The first nw subs are weighted remote qsubs, the rest have weight 1.
+func weightedQSubIndex(qsubs []*subscription, nw int) int {
+	// All weights are 1, so pick uniformly.
+	if nw == 0 {
+		return int(rand.Uint64N(uint64(len(qsubs))))
+	}
+	total := uint64(len(qsubs) - nw)
+	for _, sub := range qsubs[:nw] {
+		total += qsubWeight(sub)
+	}
+	n := rand.Uint64N(total)
+	for i, sub := range qsubs[:nw] {
+		w := qsubWeight(sub)
+		if n < w {
+			return i
+		}
+		n -= w
+	}
+	// Past the weighted prefix every sub has weight 1.
+	// Clamp in case a weight was lowered concurrently.
+	return min(nw+int(n), len(qsubs)-1)
 }
 
 // UpdateRemoteQSub should be called when we update the weight of an existing
@@ -733,16 +828,9 @@ func addNodeToResults(n *node, results *SublistResult) {
 			nqsub := make([]*subscription, 0, len(qr))
 			results.qsubs = append(results.qsubs, nqsub)
 		}
+		// Remote queue subs are added once, their weight is applied on delivery.
 		for sub := range qr {
-			if isRemoteQSub(sub) {
-				ns := atomic.LoadInt32(&sub.qw)
-				// Shadow these subscriptions
-				for n := 0; n < int(ns); n++ {
-					results.qsubs[i] = append(results.qsubs[i], sub)
-				}
-			} else {
-				results.qsubs[i] = append(results.qsubs[i], sub)
-			}
+			results.addQSub(i, sub)
 		}
 	}
 }
@@ -791,24 +879,66 @@ func matchLevel(l *level, toks []string, results *SublistResult) {
 	}
 }
 
+// matchFilterLevel collects the subscriptions that cover the filter tokens.
+// It only descends into nodes that are at least as broad as the filter token:
+// a full wildcard is only covered by a full wildcard, a partial wildcard by
+// either wildcard, and a literal by itself or either wildcard.
+func matchFilterLevel(l *level, toks []string, results *SublistResult) {
+	if l == nil || len(toks) == 0 {
+		return
+	}
+	if l.fwc != nil {
+		addNodeToResults(l.fwc, results)
+	}
+	t, last := toks[0], len(toks) == 1
+	if t == fwcs {
+		return
+	}
+	if n := l.pwc; n != nil {
+		if last {
+			addNodeToResults(n, results)
+		} else {
+			matchFilterLevel(n.next, toks[1:], results)
+		}
+	}
+	if t == pwcs {
+		return
+	}
+	if n := l.nodes[t]; n != nil {
+		if last {
+			addNodeToResults(n, results)
+		} else {
+			matchFilterLevel(n.next, toks[1:], results)
+		}
+	}
+}
+
 func matchLevelForAny(l *level, toks []string, np, nq *int) bool {
+	// When counting, keep going after a match so every matching
+	// subscription is counted, not just those on the first match found.
+	counting := np != nil && nq != nil
+	var matched bool
 	var pwc, n *node
 	for i, t := range toks {
 		if l == nil {
-			return false
+			return matched
 		}
 		if l.fwc != nil {
-			if np != nil && nq != nil {
-				*np += len(l.fwc.psubs)
-				for _, qsub := range l.fwc.qsubs {
-					*nq += len(qsub)
-				}
+			if !counting {
+				return true
 			}
-			return true
+			*np += len(l.fwc.psubs)
+			for _, qsub := range l.fwc.qsubs {
+				*nq += len(qsub)
+			}
+			matched = true
 		}
 		if pwc = l.pwc; pwc != nil {
 			if match := matchLevelForAny(pwc.next, toks[i+1:], np, nq); match {
-				return true
+				if !counting {
+					return true
+				}
+				matched = true
 			}
 		}
 		n = l.nodes[t]
@@ -819,24 +949,29 @@ func matchLevelForAny(l *level, toks []string, np, nq *int) bool {
 		}
 	}
 	if n != nil {
-		if np != nil && nq != nil {
+		if counting {
 			*np += len(n.psubs)
 			for _, qsub := range n.qsubs {
 				*nq += len(qsub)
 			}
 		}
-		return len(n.plist) > 0 || len(n.psubs) > 0 || len(n.qsubs) > 0
+		if len(n.plist) > 0 || len(n.psubs) > 0 || len(n.qsubs) > 0 {
+			if !counting {
+				return true
+			}
+			matched = true
+		}
 	}
 	if pwc != nil {
-		if np != nil && nq != nil {
+		if counting {
 			*np += len(pwc.psubs)
 			for _, qsub := range pwc.qsubs {
 				*nq += len(qsub)
 			}
 		}
-		return len(pwc.plist) > 0 || len(pwc.psubs) > 0 || len(pwc.qsubs) > 0
+		matched = matched || len(pwc.plist) > 0 || len(pwc.psubs) > 0 || len(pwc.qsubs) > 0
 	}
-	return false
+	return matched
 }
 
 // lnt is used to track descent into levels for a removal for pruning.
@@ -849,16 +984,6 @@ type lnt struct {
 // Raw low level remove, can do batches with lock held outside.
 func (s *Sublist) remove(sub *subscription, shouldLock bool, doCacheUpdates bool) error {
 	subject := string(sub.subject)
-	tsa := [32]string{}
-	tokens := tsa[:0]
-	start := 0
-	for i := 0; i < len(subject); i++ {
-		if subject[i] == btsep {
-			tokens = append(tokens, subject[start:i])
-			start = i + 1
-		}
-	}
-	tokens = append(tokens, subject[start:])
 
 	if shouldLock {
 		s.Lock()
@@ -873,7 +998,7 @@ func (s *Sublist) remove(sub *subscription, shouldLock bool, doCacheUpdates bool
 	var lnts [32]lnt
 	levels := lnts[:0]
 
-	for _, t := range tokens {
+	for t := range strings.SplitSeq(subject, tsep) {
 		lt := len(t)
 		if lt == 0 || sfwc {
 			return ErrInvalidSubject
@@ -993,6 +1118,9 @@ func (n *node) isEmpty() bool {
 
 // Return the number of nodes for the given level.
 func (l *level) numNodes() int {
+	if l == nil {
+		return 0
+	}
 	num := len(l.nodes)
 	if l.pwc != nil {
 		num++
@@ -1225,8 +1353,7 @@ func isValidSubject(subject string, checkRunes bool) bool {
 		}
 	}
 	sfwc := false
-	tokens := strings.Split(subject, tsep)
-	for _, t := range tokens {
+	for t := range strings.SplitSeq(subject, tsep) {
 		length := len(t)
 		if length == 0 || sfwc {
 			return false
@@ -1249,12 +1376,12 @@ func isValidSubject(subject string, checkRunes bool) bool {
 
 // IsValidLiteralSubject returns true if a subject is valid and literal (no wildcards), false otherwise
 func IsValidLiteralSubject(subject string) bool {
-	return isValidLiteralSubject(strings.Split(subject, tsep))
+	return isValidLiteralSubject(strings.SplitSeq(subject, tsep))
 }
 
 // isValidLiteralSubject returns true if the tokens are valid and literal (no wildcards), false otherwise
-func isValidLiteralSubject(tokens []string) bool {
-	for _, t := range tokens {
+func isValidLiteralSubject(tokens iter.Seq[string]) bool {
+	for t := range tokens {
 		if len(t) == 0 {
 			return false
 		}
@@ -1274,23 +1401,30 @@ func ValidateMapping(src string, dest string) error {
 	if dest == _EMPTY_ {
 		return nil
 	}
-	subjectTokens := strings.Split(dest, tsep)
 	sfwc := false
-	for _, t := range subjectTokens {
+	for t := range strings.SplitSeq(dest, tsep) {
 		length := len(t)
 		if length == 0 || sfwc {
 			return &mappingDestinationErr{t, ErrInvalidMappingDestinationSubject}
 		}
 
 		// if it looks like it contains a mapping function, it should be a valid mapping function
-		if length > 4 && t[0] == '{' && t[1] == '{' && t[length-2] == '}' && t[length-1] == '}' {
+		if isMappingFunctionToken(t) {
+			// Account scoped functions must have been resolved before the mapping is validated.
+			// Better error in case some (future) code path builds a transform without expanding it first.
+			if isAccountMappingFunction(t) {
+				return &mappingDestinationErr{t, ErrMappingFunctionNotAvailable}
+			}
 			if !partitionMappingFunctionRegEx.MatchString(t) &&
 				!wildcardMappingFunctionRegEx.MatchString(t) &&
 				!splitFromLeftMappingFunctionRegEx.MatchString(t) &&
 				!splitFromRightMappingFunctionRegEx.MatchString(t) &&
 				!sliceFromLeftMappingFunctionRegEx.MatchString(t) &&
 				!sliceFromRightMappingFunctionRegEx.MatchString(t) &&
-				!splitMappingFunctionRegEx.MatchString(t) {
+				!splitMappingFunctionRegEx.MatchString(t) &&
+				!leftMappingFunctionRegEx.MatchString(t) &&
+				!rightMappingFunctionRegEx.MatchString(t) &&
+				!randomMappingFunctionRegEx.MatchString(t) {
 				return &mappingDestinationErr{t, ErrUnknownMappingDestinationFunction}
 			} else {
 				continue
@@ -1330,8 +1464,7 @@ func tokensCanMatch(t1, t2 string) bool {
 	if len(t1) == 0 || len(t2) == 0 {
 		return false
 	}
-	t1c, t2c := t1[0], t2[0]
-	if t1c == pwc || t2c == pwc || t1c == fwc || t2c == fwc {
+	if t1 == pwcs || t2 == pwcs || t1 == fwcs || t2 == fwcs {
 		return true
 	}
 	return t1 == t2
@@ -1342,8 +1475,9 @@ func SubjectsCollide(subj1, subj2 string) bool {
 	if subj1 == subj2 {
 		return true
 	}
-	toks1 := strings.Split(subj1, tsep)
-	toks2 := strings.Split(subj2, tsep)
+	tsa, tsb := [32]string{}, [32]string{}
+	toks1 := tokenizeSubjectIntoSlice(tsa[:0], subj1)
+	toks2 := tokenizeSubjectIntoSlice(tsb[:0], subj2)
 	pwc1, fwc1 := analyzeTokens(toks1)
 	pwc2, fwc2 := analyzeTokens(toks2)
 	// if both literal just string compare.
@@ -1353,9 +1487,9 @@ func SubjectsCollide(subj1, subj2 string) bool {
 	}
 	// So one or both have wildcards. If one is literal than we can do subset matching.
 	if l1 && !l2 {
-		return isSubsetMatch(toks1, subj2)
+		return isSubsetMatchTokenized(toks1, toks2)
 	} else if l2 && !l1 {
-		return isSubsetMatch(toks2, subj1)
+		return isSubsetMatchTokenized(toks2, toks1)
 	}
 	// Both have wildcards.
 	// If they only have partials then the lengths must match.
@@ -1431,6 +1565,12 @@ func tokenizeSubjectIntoSlice(tts []string, subject string) []string {
 	return tts
 }
 
+// SubjectMatchesFilter returns true if the subject matches the provided
+// filter or false otherwise.
+func SubjectMatchesFilter(subject, filter string) bool {
+	return subjectIsSubsetMatch(subject, filter)
+}
+
 // Calls into the function isSubsetMatch()
 func subjectIsSubsetMatch(subject, test string) bool {
 	tsa := [32]string{}
@@ -1480,7 +1620,7 @@ func isSubsetMatchTokenized(tokens, test []string) bool {
 			}
 			continue
 		}
-		if t2[0] != pwc && strings.Compare(t1, t2) != 0 {
+		if t2 != pwcs && strings.Compare(t1, t2) != 0 {
 			return false
 		}
 	}
@@ -1612,39 +1752,59 @@ func (s *Sublist) localSubs(subs *[]*subscription, includeLeafHubs bool) {
 // All is used to collect all subscriptions.
 func (s *Sublist) All(subs *[]*subscription) {
 	s.RLock()
-	s.collectAllSubs(s.root, subs)
+	s.collectAllSubs(s.root, subs, nil)
 	s.RUnlock()
 }
 
-func (s *Sublist) addAllNodeToSubs(n *node, subs *[]*subscription) {
+func (s *Sublist) Filter(subs *[]*subscription, filter SublistFilter) {
+	s.RLock()
+	s.collectAllSubs(s.root, subs, filter)
+	s.RUnlock()
+}
+
+func (s *Sublist) addAllNodeToSubs(n *node, subs *[]*subscription, filter SublistFilter) {
 	// Normal subscriptions
 	if n.plist != nil {
-		*subs = append(*subs, n.plist...)
+		if filter == nil {
+			*subs = append(*subs, n.plist...)
+		} else {
+			for _, sub := range n.plist {
+				if filter(sub) {
+					*subs = append(*subs, sub)
+				}
+			}
+		}
 	} else {
 		for sub := range n.psubs {
+			if filter != nil && !filter(sub) {
+				continue
+			}
 			*subs = append(*subs, sub)
 		}
 	}
 	// Queue subscriptions
 	for _, qr := range n.qsubs {
 		for sub := range qr {
+			if filter != nil && !filter(sub) {
+				continue
+			}
 			*subs = append(*subs, sub)
 		}
 	}
 }
 
-func (s *Sublist) collectAllSubs(l *level, subs *[]*subscription) {
+func (s *Sublist) collectAllSubs(l *level, subs *[]*subscription, filter SublistFilter) {
 	for _, n := range l.nodes {
-		s.addAllNodeToSubs(n, subs)
-		s.collectAllSubs(n.next, subs)
+		s.addAllNodeToSubs(n, subs, filter)
+		s.collectAllSubs(n.next, subs, filter)
 	}
 	if l.pwc != nil {
-		s.addAllNodeToSubs(l.pwc, subs)
-		s.collectAllSubs(l.pwc.next, subs)
+		s.addAllNodeToSubs(l.pwc, subs, filter)
+		s.collectAllSubs(l.pwc.next, subs, filter)
 	}
 	if l.fwc != nil {
-		s.addAllNodeToSubs(l.fwc, subs)
-		s.collectAllSubs(l.fwc.next, subs)
+		s.addAllNodeToSubs(l.fwc, subs, filter)
+		s.collectAllSubs(l.fwc.next, subs, filter)
 	}
 }
 
