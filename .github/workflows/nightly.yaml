@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   run:
-    runs-on: ${{ vars.GHA_WORKER_RELEASE || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
