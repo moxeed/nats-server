@@ -13,8 +13,6 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - name: Checkout NATS
         uses: actions/checkout@v7.0.1
