@@ -3780,7 +3780,7 @@ func (c *client) msgHeaderForRouteOrLeaf(subj, reply []byte, rt *routeTarget, ac
 // Create a message header for clients. Header aware.
 func (c *client) msgHeader(subj, reply []byte, sub *subscription) []byte {
 
-	if c.opts.Zero {
+	if sub.client.opts.Zero {
 		return []byte{0, byte(c.pa.size / 256), byte(c.pa.size % 256)}
 	}
 
@@ -4113,7 +4113,7 @@ func (c *client) deliverMsg(prodIsMQTT bool, sub *subscription, acc *Account, su
 
 	// Queue to outbound buffer
 	client.queueOutbound(mh)
-	if c.opts.Zero {
+	if client.opts.Zero {
 		// CR_LF Should Be Dropped
 		client.queueOutbound(msg[:len(msg)-LEN_CR_LF])
 	} else {
