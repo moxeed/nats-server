@@ -695,6 +695,7 @@ type ClientOpts struct {
 	AccountNew   bool   `json:"new_account,omitempty"`
 	Headers      bool   `json:"headers,omitempty"`
 	NoResponders bool   `json:"no_responders,omitempty"`
+	Zero         bool   `json:"zero,omitempty"`
 
 	// Routes and Leafnodes only
 	Import *SubjectPermission `json:"import,omitempty"`
@@ -3778,6 +3779,11 @@ func (c *client) msgHeaderForRouteOrLeaf(subj, reply []byte, rt *routeTarget, ac
 
 // Create a message header for clients. Header aware.
 func (c *client) msgHeader(subj, reply []byte, sub *subscription) []byte {
+
+	if c.opts.Zero {
+		return []byte{0, byte(c.pa.size / 256), byte(c.pa.size % 256)}
+	}
+
 	// See if we should do headers. We have to have a headers msg and
 	// the client we are going to deliver to needs to support headers as well.
 	hasHeader := c.pa.hdr > 0
@@ -4107,7 +4113,12 @@ func (c *client) deliverMsg(prodIsMQTT bool, sub *subscription, acc *Account, su
 
 	// Queue to outbound buffer
 	client.queueOutbound(mh)
-	client.queueOutbound(msg)
+	if c.opts.Zero {
+		// CR_LF Should Be Dropped
+		client.queueOutbound(msg[:len(msg)-LEN_CR_LF])
+	} else {
+		client.queueOutbound(msg)
+	}
 	if prodIsMQTT {
 		// Need to add CR_LF since MQTT producers don't send CR_LF
 		client.queueOutbound([]byte(CR_LF))
