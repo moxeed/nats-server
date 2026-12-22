@@ -17,7 +17,7 @@ jobs:
       - name: Checkout NATS
         uses: actions/checkout@v7.0.1
         with:
-          path: src/github.com/moxeed/nats-server
+          path: src/github.com/nats-io/nats-server
           ref: ${{ inputs.target || 'main' }}
           fetch-depth: 0
           fetch-tags: true
@@ -49,14 +49,14 @@ jobs:
         shell: sh
         run: |
           echo "BUILD_DATE=$(date +%Y%m%d)" >> $GITHUB_ENV
-          echo "GIT_COMMIT=$(git -C "${{ github.workspace }}/src/github.com/moxeed/nats-server" rev-parse --short HEAD)" >> $GITHUB_ENV
+          echo "GIT_COMMIT=$(git -C "${{ github.workspace }}/src/github.com/nats-io/nats-server" rev-parse --short HEAD)" >> $GITHUB_ENV
           echo "BUILD_NAME=$(echo ${{ inputs.target || 'nightly' }} | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9.-]/-/g')" >> $GITHUB_ENV
 
       - name: Build and push Docker images
         uses: docker/build-push-action@v6.19.2
         with:
-          context: "${{ github.workspace }}/src/github.com/moxeed"
-          file: "${{ github.workspace }}/src/github.com/moxeed/nats-server/docker/Dockerfile.nightly"
+          context: "${{ github.workspace }}/src/github.com/nats-io"
+          file: "${{ github.workspace }}/src/github.com/nats-io/nats-server/docker/Dockerfile.nightly"
           build-args: |
             VERSION=nightly-${{ env.BUILD_DATE }}
             GIT_COMMIT=${{ env.GIT_COMMIT }}
